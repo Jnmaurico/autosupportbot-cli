@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""
+AutoSupportBot - CLI FAQ Bot
+- Responde perguntas com base em uma base de conhecimento (JSON)
+- Faz matching por palavras-chave + fallback por similaridade (difflib)
+- Aprende "na conversa" (opcional) salvando novos Q/A no JSON
+- Gera logs de conversa em ./logs
+
+Uso:
+  python bot.py
+  python bot.py --kb knowledge_base.json
+  python bot.py --no-learn
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+STOPWORDS_PT = {
+    "a", "o", "os", "as", "um", "uma", "uns", "umas",
+    "de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas",
+    "para", "pra", "por", "com", "sem", "sobre",
+    "e", "ou", "mas", "se", "que", "porque", "como",
+    "eu", "você", "vc", "ele", "ela", "eles", "elas", "me", "te", "seu", "sua",
+    "isso", "essa", "esse", "aquele", "aquela", "aqui", "ali", "lá",
+    "tá", "to", "estou", "esta", "está", "são", "ser", "foi"
+}
+
+
+@dataclass
+class KBItem:
+    id: str
+    title: str
+    category: str
+    keywords: List[str]
+    answer: str
+
+
+def now_stamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+
+def normalize(text: str) -> str:
+    text = (text or "").strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def tokenize(text: str) -> List[str]:
+    text = normalize(text)
+    # mantém letras/números, separa por não-word
+    raw = re.split(r"[^\wÀ-ÿ]+", text)
+    tokens = [t for t in raw if t and t not in STOPWORDS_PT and len(t) >= 2]
+    return tokens
+
+
+def load_kb(path: Path) -> List[KBItem]:
+    if not path.exists():
+        raise FileNotFoundError(f"KB não encontrada: {path}")
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("knowledge_base.json deve ser uma lista de itens.")
+
+    items: List[KBItem] = []
+    for i, row in enumerate(data):
+        try:
+            items.append(
+                KBItem(
+                    id=str(row["id"]),
+                    title=str(row["title"]),
+                    category=str(row.get("category", "general")),
+                    keywords=list(row.get("keywords", [])),
+                    answer=str(row["answer"]),
+                )
+            )
+        except Exception as e:
+            raise ValueError(f"Item inválido na KB (index {i}): {e}")
+    return items
+
+
+def save_kb(path: Path, items: List[KBItem]) -> None:
+    payload = [
+        {
+            "id": it.id,
+            "title": it.title,
+            "category": it.category,
+            "keywords": it.keywords,
+            "answer": it.answer,
+        }
+        for it in items
+    ]
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def keyword_score(user_tokens: List[str], item: KBItem) -> float:
+    """
+    Score básico: interseção entre tokens do usuário e keywords do item.
+    """
+    kw = [normalize(k) for k in item.keywords]
+    kw_tokens = set()
+    for k in kw:
+        kw_tokens.update(tokenize(k))
+
+    if not kw_tokens:
+        return 0.0
+
+    hits = sum(1 for t in user_tokens if t in kw_tokens)
+    return hits / max(len(kw_tokens), 1)
+
+
+def title_similarity(user_text: str, item: KBItem) -> float:
+    """
+    Similaridade por título, útil quando usuário escreve algo parecido com o tema.
+    """
+    return SequenceMatcher(None, normalize(user_text), normalize(item.title)).ratio()
+
+
+def find_best_answer(user_text: str, items: List[KBItem]) -> Tuple[Optional[KBItem], float, Dict[str, float]]:
+    user_tokens = tokenize(user_text)
+
+    best_item: Optional[KBItem] = None
+    best_score = 0.0
+    debug = {}
+
+    for it in items:
+        ks = keyword_score(user_tokens, it)
+        ts = title_similarity(user_text, it)
+
+        # Combinação ponderada
+        score = (0.75 * ks) + (0.25 * ts)
+
+        # Pequeno bônus se tiver palavra "forte" no texto
+        if re.search(r"\burgente|erro|falha|não funciona|nao funciona|fora do ar|down\b", normalize(user_text)):
+            if it.category in {"login", "errors", "incident"}:
+                score += 0.05
+
+        if score > best_score:
+            best_score = score
+            best_item = it
+
+        debug[it.id] = score
+
+    return best_item, best_score, debug
+
+
+def ensure_logs_dir() -> Path:
+    p = Path("logs")
+    p.mkdir(exist_ok=True)
+    return p
+
+
+def log_line(log_path: Path, who: str, text: str) -> None:
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(f"[{datetime.now().isoformat(timespec='seconds')}] {who}: {text}\n")
+
+
+def prompt_new_qa() -> Tuple[str, str, List[str], str]:
+    print("\nBeleza. Vou salvar isso na KB pra próxima. Responde rapidinho:")
+    title = input("Título curto (ex: 'Reset de senha'): ").strip() or "Novo item"
+    category = input("Categoria (ex: login/errors/billing/howto): ").strip() or "general"
+    keywords_raw = input("Palavras-chave (separe por vírgula): ").strip()
+    keywords = [k.strip() for k in keywords_raw.split(",") if k.strip()] or []
+    answer = input("Resposta (texto completo): ").strip() or "Sem resposta cadastrada."
+    return title, category, keywords, answer
+
+
+def new_item_id(items: List[KBItem]) -> str:
+    # IDs incrementais simples (KB-0001 etc)
+    nums = []
+    for it in items:
+        m = re.search(r"(\d+)$", it.id)
+        if m:
+            nums.append(int(m.group(1)))
+    nxt = (max(nums) + 1) if nums else 1
+    return f"KB-{nxt:04d}"
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="AutoSupportBot - FAQ bot em linha de comando.")
+    parser.add_argument("--kb", default="knowledge_base.json", help="Caminho da base de conhecimento (JSON).")
+    parser.add_argument("--threshold", type=float, default=0.32, help="Score mínimo para responder com confiança.")
+    parser.add_argument("--no-learn", action="store_true", help="Desabilita salvar novas respostas na KB.")
+    parser.add_argument("--show-debug", action="store_true", help="Mostra scores internos (debug).")
+    args = parser.parse_args(argv)
+
+    kb_path = Path(args.kb)
+
+    try:
+        items = load_kb(kb_path)
+    except Exception as e:
+        print(f"❌ Erro carregando KB: {e}", file=sys.stderr)
+        return 1
+
+    log_path = ensure_logs_dir() / f"conversation_{now_stamp()}.log"
+
+    print("🤖 AutoSupportBot (CLI)")
+    print("Digite sua pergunta. Use /help, /list, /exit\n")
+
+    while True:
+        user_text = input("Você: ").strip()
+        if not user_text:
+            continue
+
+        log_line(log_path, "USER", user_text)
+
+        cmd = normalize(user_text)
+        if cmd in {"/exit", "/quit"}:
+            print("Bot: Fechou. Até mais! 👋")
+            log_line(log_path, "BOT", "Encerrado pelo usuário.")
+            break
+
+        if cmd == "/help":
+            msg = (
+                "Comandos:\n"
+                "  /help  mostra ajuda\n"
+                "  /list  lista temas disponíveis\n"
+                "  /exit  sai\n"
+            )
+            print("Bot:", msg)
+            log_line(log_path, "BOT", msg)
+            continue
+
+        if cmd == "/list":
+            cats: Dict[str, List[str]] = {}
+            for it in items:
+                cats.setdefault(it.category, []).append(it.title)
+            print("Bot: Temas cadastrados:")
+            for c in sorted(cats.keys()):
+                print(f"  - {c}:")
+                for t in sorted(cats[c]):
+                    print(f"      • {t}")
+            log_line(log_path, "BOT", "Listagem exibida.")
+            continue
+
+        best, score, debug_scores = find_best_answer(user_text, items)
+
+        if args.show_debug:
+            top5 = sorted(debug_scores.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            print("DBG top:", ", ".join([f"{k}:{v:.2f}" for k, v in top5]))
+
+        if best and score >= args.threshold:
+            response = best.answer
+            print(f"Bot ({best.category} | {best.id} | score {score:.2f}): {response}")
+            log_line(log_path, "BOT", f"[{best.id} score={score:.2f}] {response}")
+        else:
+            fallback = (
+                "Não achei uma resposta perfeita aqui 😅\n"
+                "Você pode reformular ou me dizer qual é o contexto (erro, login, cobrança, etc)."
+            )
+            print("Bot:", fallback)
+            log_line(log_path, "BOT", f"[NO_MATCH score={score:.2f}] {fallback}")
+
+            if args.no_learn:
+                continue
+
+            # Pergunta se quer salvar
+            ans = input("Quer salvar uma resposta pra isso? (s/n): ").strip().lower()
+            if ans.startswith("s"):
+                title, category, keywords, answer = prompt_new_qa()
+                nid = new_item_id(items)
+                items.append(KBItem(id=nid, title=title, category=category, keywords=keywords, answer=answer))
+                try:
+                    save_kb(kb_path, items)
+                    ok = f"✅ Salvo na KB como {nid}."
+                    print("Bot:", ok)
+                    log_line(log_path, "BOT", ok)
+                except Exception as e:
+                    err = f"❌ Falha ao salvar KB: {e}"
+                    print("Bot:", err)
+                    log_line(log_path, "BOT", err)
+
+    print(f"\n📝 Log salvo em: {log_path.resolve()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
